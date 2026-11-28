@@ -1,5 +1,6 @@
 #include "mask-source.h"
 #include "obs-utils.h"
+#include <math.h>
 
 mask_source_data_t *mask_source_create(obs_data_t *settings)
 {
@@ -142,6 +143,7 @@ void mask_source_update(mask_source_data_t *data, obs_data_t *settings)
 	}
 	}
 	data->mask_source_scaling = (uint32_t)obs_data_get_int(settings, "mask_source_scaling_type");
+	data->auto_scale_pct = fmaxf((float)obs_data_get_double(settings, "mask_source_auto_scale_pct") / 100.0f, 0.001f);
 
 	data->mask_offset.x = (float)obs_data_get_double(settings, "mask_source_mask_offset_x");
 	data->mask_offset.y = (float)obs_data_get_double(settings, "mask_source_mask_offset_y");
@@ -161,6 +163,7 @@ void mask_source_defaults(obs_data_t *settings)
 	obs_data_set_default_double(settings, "mask_source_mask_width", -1.0);
 	obs_data_set_default_double(settings, "mask_source_mask_height", -1.0);
 	obs_data_set_default_double(settings, "mask_source_mask_pct", 100.0);
+	obs_data_set_default_double(settings, "mask_source_auto_scale_pct", 100.0);
 }
 
 void source_mask_top_properties(obs_properties_t *props, mask_source_data_t *data)
@@ -183,6 +186,18 @@ void source_mask_top_properties(obs_properties_t *props, mask_source_data_t *dat
 
 	obs_property_list_add_int(source_scaling, obs_module_text(MASK_SOURCE_SCALING_STRETCH_LABEL),
 				  MASK_SOURCE_SCALING_STRETCH);
+	obs_property_list_add_int(source_scaling, obs_module_text(MASK_SOURCE_SCALING_ORIGINAL_LABEL),
+				  MASK_SOURCE_SCALING_ORIGINAL);
+	obs_property_list_add_int(source_scaling, obs_module_text(MASK_SOURCE_SCALING_FIT_LABEL),
+				  MASK_SOURCE_SCALING_FIT);
+	obs_property_list_add_int(source_scaling, obs_module_text(MASK_SOURCE_SCALING_FILL_LABEL),
+				  MASK_SOURCE_SCALING_FILL);
+	obs_property_list_add_int(source_scaling, obs_module_text(MASK_SOURCE_SCALING_FIT_WIDTH_LABEL),
+				  MASK_SOURCE_SCALING_FIT_WIDTH);
+	obs_property_list_add_int(source_scaling, obs_module_text(MASK_SOURCE_SCALING_FIT_HEIGHT_LABEL),
+				  MASK_SOURCE_SCALING_FIT_HEIGHT);
+	obs_property_list_add_int(source_scaling, obs_module_text(MASK_SOURCE_SCALING_FIT_NO_ENLARGE_LABEL),
+				  MASK_SOURCE_SCALING_FIT_NO_ENLARGE);
 	obs_property_list_add_int(source_scaling, obs_module_text(MASK_SOURCE_SCALING_MANUAL_LABEL),
 				  MASK_SOURCE_SCALING_MANUAL);
 
@@ -227,6 +242,12 @@ void source_mask_bot_properties(obs_properties_t *props, mask_source_data_t *dat
 					    obs_module_text("AdvancedMasks.SourceMask.SourceScaling.Height"), 0, 5000.0,
 					    1.0);
 	obs_property_float_set_suffix(p, "px");
+
+	// Used by the aspect-ratio-keeping scaling modes (fit, fill, original size...).
+	p = obs_properties_add_float_slider(mask_source_scaling_group, "mask_source_auto_scale_pct",
+					    obs_module_text("AdvancedMasks.SourceMask.SourceScaling.ExtraScale"), 1.0,
+					    1000.0, 0.1);
+	obs_property_float_set_suffix(p, "%");
 
 	p = obs_properties_add_float_slider(mask_source_scaling_group, "mask_source_mask_position_x",
 					    obs_module_text("AdvancedMasks.SourceMask.SourceScaling.PositionX"),
@@ -394,6 +415,34 @@ void source_mask_bot_properties(obs_properties_t *props, mask_source_data_t *dat
 				 mask_source_compression_group);
 }
 
+// Shows or hides the scaling settings that matter for the selected scaling mode:
+//  - Stretch:  nothing, the whole group is hidden
+//  - Manual:   the "scale by" controls, then position/rotation/offset/boundaries
+//  - others:   the extra scale slider, then position/rotation/offset/boundaries
+// "props" can be the filter's top level properties or a nested group; names that
+// are not found are ignored.
+void source_mask_scaling_visibility(obs_properties_t *props, obs_data_t *settings)
+{
+	uint32_t scaling = (uint32_t)obs_data_get_int(settings, "mask_source_scaling_type");
+	uint32_t scale_by = (uint32_t)obs_data_get_int(settings, "mask_source_scale_by");
+	bool stretch = scaling == MASK_SOURCE_SCALING_STRETCH;
+	bool manual = scaling == MASK_SOURCE_SCALING_MANUAL;
+	bool aspect_modes = !stretch && !manual;
+
+	setting_visibility("mask_source_scaling_group", !stretch, props);
+	setting_visibility("mask_source_scale_by", manual, props);
+	setting_visibility("mask_source_mask_pct", manual && scale_by == MASK_SOURCE_SCALE_BY_PERCENT, props);
+	setting_visibility("mask_source_mask_width",
+			   manual && (scale_by == MASK_SOURCE_SCALE_BY_WIDTH ||
+				      scale_by == MASK_SOURCE_SCALE_BY_WIDTH_HEIGHT),
+			   props);
+	setting_visibility("mask_source_mask_height",
+			   manual && (scale_by == MASK_SOURCE_SCALE_BY_HEIGHT ||
+				      scale_by == MASK_SOURCE_SCALE_BY_WIDTH_HEIGHT),
+			   props);
+	setting_visibility("mask_source_auto_scale_pct", aspect_modes, props);
+}
+
 static bool setting_mask_source_scale_by_modified(void *data, obs_properties_t *props, obs_property_t *p,
 						  obs_data_t *settings)
 {
@@ -469,9 +518,11 @@ static bool setting_mask_source_scaling_modified(void *data, obs_properties_t *p
 	uint32_t current = (uint32_t)obs_data_get_int(settings, "mask_source_scaling_type");
 	if (prior != current) {
 		filter->mask_source_scaling = current;
-		load_source_mask_effect(filter);
-		setting_visibility("mask_source_scaling_group",
-				   filter->mask_source_scaling == MASK_SOURCE_SCALING_MANUAL, props);
+		// The shader only differs between Stretch and all other modes.
+		if ((prior == MASK_SOURCE_SCALING_STRETCH) != (current == MASK_SOURCE_SCALING_STRETCH)) {
+			load_source_mask_effect(filter);
+		}
+		source_mask_scaling_visibility(props, settings);
 		return true;
 	}
 	return false;
@@ -566,6 +617,11 @@ bool setting_mask_source_filter_modified(obs_properties_t *props, obs_property_t
 		break;
 	}
 
+	// The filter code calls this right after it has shown the scaling group for the
+	// source and image mask types, so this is also where the scaling settings get
+	// their visibility for the selected scaling mode.
+	source_mask_scaling_visibility(props, settings);
+
 	return true;
 }
 
@@ -577,10 +633,6 @@ static void set_render_params(mask_source_data_t *data, color_adjustments_data_t
 
 	if (data->param_source_mask_rotation) {
 		gs_effect_set_float(data->param_source_mask_rotation, data->rotation);
-	}
-
-	if (data->param_source_mask_position) {
-		gs_effect_set_vec2(data->param_source_mask_position, &data->mask_position);
 	}
 
 	if (data->param_source_mask_invert) {
@@ -648,6 +700,98 @@ static void set_render_params(mask_source_data_t *data, color_adjustments_data_t
 	}
 }
 
+// Works out how big the mask is and where it sits on the filtered source, and
+// hands that to the shader.
+//  mask_width/mask_height: pixel size of the mask (source or image)
+//  src_width/src_height:   pixel size of the filtered source
+// Stretch ignores all of this (the shader just stretches the mask).  Manual keeps
+// its "scale by" behavior.  The other modes keep the aspect ratio of the mask:
+// the mask is scaled, then its positional-alignment point is placed on the same
+// point of the filtered source (e.g. center on center), and the position and
+// offset sliders move it from there.
+static void update_mask_geometry(mask_source_data_t *data, uint32_t mask_width, uint32_t mask_height,
+				 uint32_t src_width, uint32_t src_height)
+{
+	const float mw = fmaxf((float)mask_width, 1.0f);
+	const float mh = fmaxf((float)mask_height, 1.0f);
+	const float sw = (float)src_width;
+	const float sh = (float)src_height;
+
+	data->source_size.x = sw;
+	data->source_size.y = sh;
+
+	struct vec2 position = data->mask_position;
+	bool aspect_mode = true;
+	float scale = 1.0f;
+
+	switch (data->mask_source_scaling) {
+	case MASK_SOURCE_SCALING_ORIGINAL:
+		scale = 1.0f;
+		break;
+	case MASK_SOURCE_SCALING_FIT:
+		scale = fminf(sw / mw, sh / mh);
+		break;
+	case MASK_SOURCE_SCALING_FILL:
+		scale = fmaxf(sw / mw, sh / mh);
+		break;
+	case MASK_SOURCE_SCALING_FIT_WIDTH:
+		scale = sw / mw;
+		break;
+	case MASK_SOURCE_SCALING_FIT_HEIGHT:
+		scale = sh / mh;
+		break;
+	case MASK_SOURCE_SCALING_FIT_NO_ENLARGE:
+		scale = fminf(1.0f, fminf(sw / mw, sh / mh));
+		break;
+	default:
+		aspect_mode = false;
+		break;
+	}
+
+	if (aspect_mode) {
+		scale *= data->auto_scale_pct;
+		data->mask_source_size.x = fmaxf(mw * scale, 1.0f);
+		data->mask_source_size.y = fmaxf(mh * scale, 1.0f);
+		position.x += data->positional_alignment.x * sw;
+		position.y += data->positional_alignment.y * sh;
+	} else {
+		switch (data->mask_source_scale_by) {
+		case MASK_SOURCE_SCALE_BY_PERCENT:
+			data->mask_source_size.x = mw * data->mask_scale_pct;
+			data->mask_source_size.y = mh * data->mask_scale_pct;
+			break;
+		case MASK_SOURCE_SCALE_BY_WIDTH:
+			data->mask_source_size.x = data->mask_scale_width;
+			data->mask_source_size.y = mh * data->mask_scale_width / mw;
+			break;
+		case MASK_SOURCE_SCALE_BY_HEIGHT:
+			data->mask_source_size.y = data->mask_scale_height;
+			data->mask_source_size.x = mw * data->mask_scale_height / mh;
+			break;
+		case MASK_SOURCE_SCALE_BY_WIDTH_HEIGHT:
+			data->mask_source_size.x = data->mask_scale_width;
+			data->mask_source_size.y = data->mask_scale_height;
+			break;
+		}
+	}
+
+	if (data->param_source_source_image_size) {
+		gs_effect_set_vec2(data->param_source_source_image_size, &data->source_size);
+	}
+
+	if (data->param_source_mask_image_size) {
+		gs_effect_set_vec2(data->param_source_mask_image_size, &data->mask_source_size);
+	}
+
+	if (data->param_source_mask_offset) {
+		gs_effect_set_vec2(data->param_source_mask_offset, &data->mask_offset);
+	}
+
+	if (data->param_source_mask_position) {
+		gs_effect_set_vec2(data->param_source_mask_position, &position);
+	}
+}
+
 gs_texrender_t *get_mask_source_texrender(mask_source_data_t *data, base_filter_data_t *base)
 {
 	gs_texrender_t *mask_source_render = NULL;
@@ -688,39 +832,8 @@ gs_texrender_t *get_mask_source_texrender(mask_source_data_t *data, base_filter_
 	mask_source_render = gs_texrender_create(format, GS_ZS_NONE);
 	uint32_t base_width = obs_source_get_width(source);
 	uint32_t base_height = obs_source_get_height(source);
-	data->source_size.x = (float)base->width;
-	data->source_size.y = (float)base->height;
 
-	switch (data->mask_source_scale_by) {
-	case MASK_SOURCE_SCALE_BY_PERCENT:
-		data->mask_source_size.x = (float)base_width * data->mask_scale_pct;
-		data->mask_source_size.y = (float)base_height * data->mask_scale_pct;
-		break;
-	case MASK_SOURCE_SCALE_BY_WIDTH:
-		data->mask_source_size.x = data->mask_scale_width;
-		data->mask_source_size.y = (float)base_height * data->mask_scale_width / (float)base_width;
-		break;
-	case MASK_SOURCE_SCALE_BY_HEIGHT:
-		data->mask_source_size.y = data->mask_scale_height;
-		data->mask_source_size.x = (float)base_width * data->mask_scale_height / (float)base_height;
-		break;
-	case MASK_SOURCE_SCALE_BY_WIDTH_HEIGHT:
-		data->mask_source_size.x = data->mask_scale_width;
-		data->mask_source_size.y = data->mask_scale_height;
-		break;
-	}
-
-	if (data->param_source_source_image_size) {
-		gs_effect_set_vec2(data->param_source_source_image_size, &data->source_size);
-	}
-
-	if (data->param_source_mask_image_size) {
-		gs_effect_set_vec2(data->param_source_mask_image_size, &data->mask_source_size);
-	}
-
-	if (data->param_source_mask_offset) {
-		gs_effect_set_vec2(data->param_source_mask_offset, &data->mask_offset);
-	}
+	update_mask_geometry(data, base_width, base_height, base->width, base->height);
 
 	gs_blend_state_push();
 	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
@@ -778,7 +891,7 @@ void render_source_mask(mask_source_data_t *data, base_filter_data_t *base, colo
 		strcpy(technique, base->mask_effect == MASK_EFFECT_ADJUSTMENT ? "Adjustments" : "Alpha");
 		char *techniqueType = data->compression_type == MASK_SOURCE_COMPRESSION_THRESHOLD ? "Threshold"
 				      : data->compression_type == MASK_SOURCE_COMPRESSION_RANGE   ? "Range"
-												  : "";
+											  : "";
 		strcat(technique, techniqueType);
 		const enum gs_color_format format = gs_get_format_from_space(source_space);
 		if (obs_source_process_filter_begin_with_color_space(base->context, format, source_space,
@@ -825,39 +938,8 @@ void render_image_mask(mask_source_data_t *data, base_filter_data_t *base, color
 
 		uint32_t base_width = gs_texture_get_width(source_texture);
 		uint32_t base_height = gs_texture_get_height(source_texture);
-		data->source_size.x = (float)base->width;
-		data->source_size.y = (float)base->height;
 
-		switch (data->mask_source_scale_by) {
-		case MASK_SOURCE_SCALE_BY_PERCENT:
-			data->mask_source_size.x = (float)base_width * data->mask_scale_pct;
-			data->mask_source_size.y = (float)base_height * data->mask_scale_pct;
-			break;
-		case MASK_SOURCE_SCALE_BY_WIDTH:
-			data->mask_source_size.x = data->mask_scale_width;
-			data->mask_source_size.y = (float)base_height * data->mask_scale_width / (float)base_width;
-			break;
-		case MASK_SOURCE_SCALE_BY_HEIGHT:
-			data->mask_source_size.y = data->mask_scale_height;
-			data->mask_source_size.x = (float)base_width * data->mask_scale_height / (float)base_height;
-			break;
-		case MASK_SOURCE_SCALE_BY_WIDTH_HEIGHT:
-			data->mask_source_size.x = data->mask_scale_width;
-			data->mask_source_size.y = data->mask_scale_height;
-			break;
-		}
-
-		if (data->param_source_source_image_size) {
-			gs_effect_set_vec2(data->param_source_source_image_size, &data->source_size);
-		}
-
-		if (data->param_source_mask_image_size) {
-			gs_effect_set_vec2(data->param_source_mask_image_size, &data->mask_source_size);
-		}
-
-		if (data->param_source_mask_offset) {
-			gs_effect_set_vec2(data->param_source_mask_offset, &data->mask_offset);
-		}
+		update_mask_geometry(data, base_width, base_height, base->width, base->height);
 
 		if (data->param_source_mask_source_image && source_texture) {
 			gs_effect_set_texture(data->param_source_mask_source_image, source_texture);
@@ -872,7 +954,7 @@ void render_image_mask(mask_source_data_t *data, base_filter_data_t *base, color
 		strcpy(technique, base->mask_effect == MASK_EFFECT_ADJUSTMENT ? "Adjustments" : "Alpha");
 		char *techniqueType = data->compression_type == MASK_SOURCE_COMPRESSION_THRESHOLD ? "Threshold"
 				      : data->compression_type == MASK_SOURCE_COMPRESSION_RANGE   ? "Range"
-												  : "";
+											  : "";
 		strcat(technique, techniqueType);
 		const enum gs_color_format format = gs_get_format_from_space(source_space);
 		if (obs_source_process_filter_begin_with_color_space(base->context, format, source_space,
@@ -924,8 +1006,9 @@ gs_effect_t *load_source_mask_file(gs_effect_t *effect, const char *effect_file_
 	dstr_cat(&filename, effect_file_path);
 	char *errors = NULL;
 
-	const char *defines = (data->mask_source_scaling == MASK_SOURCE_SCALING_MANUAL) ? "#define MANUAL_SCALING 1"
-											: "";
+	// Every scaling mode except Stretch uses the positioned/scaled mask path of the shader.
+	const char *defines = (data->mask_source_scaling != MASK_SOURCE_SCALING_STRETCH) ? "#define MANUAL_SCALING 1"
+											 : "";
 
 	dstr_cat(&shader_text, defines);
 	char *file_contents = load_shader_from_file(filename.array);
