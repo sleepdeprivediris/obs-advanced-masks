@@ -26,6 +26,21 @@
 #define MASK_SOURCE_SCALING_STRETCH_LABEL "AdvancedMasks.SourceMask.SourceScaling.Stretch"
 #define MASK_SOURCE_SCALING_MANUAL 1
 #define MASK_SOURCE_SCALING_MANUAL_LABEL "AdvancedMasks.SourceMask.SourceScaling.Manual"
+// The scaling modes below keep the aspect ratio of the mask and place it using
+// the positional alignment.  Their numbers are only ever appended, so settings
+// saved with older versions keep their meaning.
+#define MASK_SOURCE_SCALING_ORIGINAL 2
+#define MASK_SOURCE_SCALING_ORIGINAL_LABEL "AdvancedMasks.SourceMask.SourceScaling.Original"
+#define MASK_SOURCE_SCALING_FIT 3
+#define MASK_SOURCE_SCALING_FIT_LABEL "AdvancedMasks.SourceMask.SourceScaling.Fit"
+#define MASK_SOURCE_SCALING_FILL 4
+#define MASK_SOURCE_SCALING_FILL_LABEL "AdvancedMasks.SourceMask.SourceScaling.Fill"
+#define MASK_SOURCE_SCALING_FIT_WIDTH 5
+#define MASK_SOURCE_SCALING_FIT_WIDTH_LABEL "AdvancedMasks.SourceMask.SourceScaling.FitWidth"
+#define MASK_SOURCE_SCALING_FIT_HEIGHT 6
+#define MASK_SOURCE_SCALING_FIT_HEIGHT_LABEL "AdvancedMasks.SourceMask.SourceScaling.FitHeight"
+#define MASK_SOURCE_SCALING_FIT_NO_ENLARGE 7
+#define MASK_SOURCE_SCALING_FIT_NO_ENLARGE_LABEL "AdvancedMasks.SourceMask.SourceScaling.FitNoEnlarge"
 
 #define MASK_SOURCE_SCALE_BY_PERCENT 0
 #define MASK_SOURCE_SCALE_BY_PERCENT_LABEL "AdvancedMasks.SourceMask.SourceScaling.ScaleBy.Percent"
@@ -91,6 +106,7 @@ struct mask_source_data {
 	float mask_scale_pct;
 	float mask_scale_width;
 	float mask_scale_height;
+	float auto_scale_pct;
 	struct vec2 mask_source_size;
 	struct vec2 source_size;
 	struct vec2 mask_offset;
@@ -131,6 +147,7 @@ extern void mask_source_update(mask_source_data_t *data, obs_data_t *settings);
 extern void mask_source_defaults(obs_data_t *settings);
 extern void source_mask_top_properties(obs_properties_t *props, mask_source_data_t *data);
 extern void source_mask_bot_properties(obs_properties_t *props, mask_source_data_t *data);
+extern void source_mask_scaling_visibility(obs_properties_t *props, obs_data_t *settings);
 extern void render_source_mask(mask_source_data_t *data, base_filter_data_t *base, color_adjustments_data_t *color_adj);
 extern void render_image_mask(mask_source_data_t *data, base_filter_data_t *base, color_adjustments_data_t *color_adj);
 static void set_render_params(mask_source_data_t *data, color_adjustments_data_t *color_adj);
